@@ -1,0 +1,11 @@
+node_modules/
+app/node_modules/
+app/.next/
+app/.vercel/
+bin/
+hasil/
+worker/jobs/
+worker/*.log
+publik/*.log
+agy-prompt.txt
+*.err

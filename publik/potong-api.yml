@@ -1,0 +1,6 @@
+tunnel: 1afd9568-d171-42d0-aa56-d0e69b5c0a94
+credentials-file: C:\Users\USER\.cloudflared\1afd9568-d171-42d0-aa56-d0e69b5c0a94.json
+ingress:
+  - hostname: potong-api.sabaksentral.com
+    service: http://127.0.0.1:3890
+  - service: http_status:404

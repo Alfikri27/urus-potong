@@ -1,0 +1,470 @@
+﻿import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { downloadAndSplitYouTube, findBinaries, getVideoInfo, planSegments, splitVideoFile, slugify, probeDuration, formatTime } from "../core/cutter.mjs";
+
+const PORT = Number(process.env.PORT || 3890);
+const JOBS_DIR = path.resolve(import.meta.dirname, "jobs");
+const API_KEY = process.env.URUS_POTONG_API_KEY || "";
+const JOB_TTL_MS = 24 * 60 * 60 * 1000;
+
+fs.mkdirSync(JOBS_DIR, { recursive: true });
+
+// CRC32 table for pure-JS STORE ZIP streaming
+const CRC_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  CRC_TABLE[n] = c >>> 0;
+}
+function crc32File(filePath) {
+  return new Promise((resolve, reject) => {
+    let crc = 0xffffffff;
+    const rs = fs.createReadStream(filePath);
+    rs.on("data", (buf) => {
+      for (let i = 0; i < buf.length; i++) crc = CRC_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+    });
+    rs.on("end", () => resolve((crc ^ 0xffffffff) >>> 0));
+    rs.on("error", reject);
+  });
+}
+
+const jobs = new Map();
+
+function loadExistingJobs() {
+  if (!fs.existsSync(JOBS_DIR)) return;
+  for (const entry of fs.readdirSync(JOBS_DIR, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const metaPath = path.join(JOBS_DIR, entry.name, "job.json");
+    if (!fs.existsSync(metaPath)) continue;
+    try {
+      const job = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      if (job.status === "processing" || job.status === "queued") {
+        job.status = "error";
+        job.error = "Proses terhenti saat server restart.";
+      }
+      jobs.set(job.id, job);
+    } catch {}
+  }
+}
+
+function saveJob(job) {
+  jobs.set(job.id, job);
+  const dir = path.join(JOBS_DIR, job.id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify(job, null, 2), "utf8");
+}
+
+function cleanupOldJobs() {
+  const now = Date.now();
+  for (const [id, job] of jobs.entries()) {
+    const age = now - new Date(job.createdAt).getTime();
+    if (age > JOB_TTL_MS && job.status !== "processing") {
+      try { fs.rmSync(path.join(JOBS_DIR, id), { recursive: true, force: true }); } catch {}
+      jobs.delete(id);
+    }
+  }
+}
+
+loadExistingJobs();
+setInterval(cleanupOldJobs, 60 * 60 * 1000);
+
+function setCors(req, res) {
+  const origin = req.headers.origin || "*";
+  const allowed = origin === "*" || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin) || /^https:\/\/[a-z0-9-]+\.vercel\.app$/.test(origin) || /^https:\/\/[a-z0-9-]+\.sabaksentral\.com$/.test(origin);
+  res.setHeader("Access-Control-Allow-Origin", allowed ? origin : "https://urus-potong.vercel.app");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Api-Key, X-File-Name, X-Segment-Seconds");
+  res.setHeader("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range");
+}
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(body) });
+  res.end(body);
+}
+
+function readJsonBody(req, maxBytes = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > maxBytes) { reject(new Error("Payload terlalu besar")); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")); }
+      catch { reject(new Error("JSON tidak valid")); }
+    });
+    req.on("error", reject);
+  });
+}
+
+function serializeJob(job) {
+  return {
+    ...job,
+    parts: (job.parts || []).map((p) => ({
+      index: p.index,
+      totalParts: p.totalParts || (job.parts ? job.parts.length : 1),
+      label: p.label,
+      fullLabel: p.fullLabel || (p.label + " dari " + (job.parts ? job.parts.length : 1)),
+      filename: p.filename,
+      sizeBytes: p.sizeBytes,
+      durationSec: p.durationSec,
+      startSec: p.startSec,
+      endSec: p.endSec,
+      startFormatted: p.startFormatted,
+      endFormatted: p.endFormatted,
+      rangeFormatted: p.rangeFormatted,
+      streamUrl: "/api/jobs/" + job.id + "/parts/" + encodeURIComponent(p.filename),
+      downloadUrl: "/api/jobs/" + job.id + "/parts/" + encodeURIComponent(p.filename) + "?download=1",
+    })),
+    zipUrl: "/api/jobs/" + job.id + "/zip",
+  };
+}
+
+async function streamZip(res, job) {
+  const jobDir = path.join(JOBS_DIR, job.id);
+  const parts = (job.parts || []).filter((p) => fs.existsSync(path.join(jobDir, p.filename)));
+  if (parts.length === 0) return sendJson(res, 404, { error: "Tidak ada file part untuk di-ZIP." });
+
+  const entries = [];
+  for (const p of parts) {
+    const abs = path.join(jobDir, p.filename);
+    const stat = fs.statSync(abs);
+    const crc = await crc32File(abs);
+    const nameBuf = Buffer.from(p.filename, "utf8");
+    entries.push({ abs, nameBuf, size: stat.size, crc, offset: 0 });
+  }
+
+  const zipName = "urus-potong-" + slugify(job.title || job.id, 36) + ".zip";
+  res.writeHead(200, {
+    "Content-Type": "application/zip",
+    "Content-Disposition": "attachment; filename=\"" + zipName + "\"",
+    "Cache-Control": "no-store",
+  });
+
+  let offset = 0;
+  for (const e of entries) {
+    e.offset = offset;
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(0, 6);
+    lh.writeUInt16LE(0, 8);
+    lh.writeUInt16LE(0, 10);
+    lh.writeUInt16LE(0, 12);
+    lh.writeUInt32LE(e.crc, 14);
+    lh.writeUInt32LE(e.size, 18);
+    lh.writeUInt32LE(e.size, 22);
+    lh.writeUInt16LE(e.nameBuf.length, 26);
+    lh.writeUInt16LE(0, 28);
+    res.write(lh);
+    res.write(e.nameBuf);
+    offset += 30 + e.nameBuf.length;
+    await new Promise((resolve, reject) => {
+      const rs = fs.createReadStream(e.abs);
+      rs.on("data", (chunk) => { offset += chunk.length; if (!res.write(chunk)) rs.pause(); });
+      res.on("drain", () => rs.resume());
+      rs.on("end", resolve);
+      rs.on("error", reject);
+    });
+  }
+
+  const cdStart = offset;
+  let cdSize = 0;
+  for (const e of entries) {
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0, 8);
+    cd.writeUInt16LE(0, 10);
+    cd.writeUInt16LE(0, 12);
+    cd.writeUInt16LE(0, 14);
+    cd.writeUInt32LE(e.crc, 16);
+    cd.writeUInt32LE(e.size, 20);
+    cd.writeUInt32LE(e.size, 24);
+    cd.writeUInt16LE(e.nameBuf.length, 28);
+    cd.writeUInt16LE(0, 30);
+    cd.writeUInt16LE(0, 32);
+    cd.writeUInt16LE(0, 34);
+    cd.writeUInt16LE(0, 36);
+    cd.writeUInt32LE(0, 38);
+    cd.writeUInt32LE(e.offset, 42);
+    res.write(cd);
+    res.write(e.nameBuf);
+    cdSize += 46 + e.nameBuf.length;
+  }
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdSize, 12);
+  eocd.writeUInt32LE(cdStart, 16);
+  eocd.writeUInt16LE(0, 20);
+  res.end(eocd);
+}
+
+const server = http.createServer(async (req, res) => {
+  setCors(req, res);
+  if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+
+  const parsed = new URL(req.url || "/", "http://127.0.0.1");
+  const pathname = parsed.pathname;
+
+  if (API_KEY && pathname !== "/health") {
+    const key = req.headers["x-api-key"] || parsed.searchParams.get("key") || "";
+    if (key !== API_KEY) return sendJson(res, 401, { error: "API key tidak valid." });
+  }
+
+  try {
+    if (req.method === "GET" && pathname === "/health") {
+      const bins = findBinaries();
+      const activeJobs = [...jobs.values()].filter((j) => j.status === "processing").length;
+      return sendJson(res, 200, {
+        ok: true,
+        service: "urus-potong-worker",
+        ytDlp: Boolean(bins.ytdlp),
+        ffmpeg: Boolean(bins.ffmpeg),
+        ffprobe: Boolean(bins.ffprobe),
+        activeJobs,
+        totalJobs: jobs.size,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/info") {
+      const body = await readJsonBody(req);
+      const url = String(body.url || "").trim();
+      const segmentSeconds = Math.max(5, Math.floor(Number(body.segmentSeconds) || 300));
+      const info = await getVideoInfo(url);
+      const plannedParts = planSegments(info.duration, segmentSeconds);
+      return sendJson(res, 200, { ok: true, info, segmentSeconds, plannedParts });
+    }
+
+    if (req.method === "POST" && pathname === "/api/split") {
+      const body = await readJsonBody(req);
+      const url = String(body.url || "").trim();
+      const segmentSeconds = Math.max(5, Math.floor(Number(body.segmentSeconds) || 300));
+      const rawQ = String(body.resolution || body.quality || "720").toLowerCase().replace(/p$/, ""); const quality = ["360", "480", "720", "1080", "best"].includes(rawQ) ? rawQ : "720";
+      const jobId = "job-" + Date.now() + "-" + crypto.randomBytes(3).toString("hex");
+      const jobDir = path.join(JOBS_DIR, jobId);
+      const job = {
+        id: jobId,
+        sourceType: "youtube",
+        url,
+        title: body.title || "Memuat info YouTube...",
+        channel: body.channel || "",
+        thumbnail: body.thumbnail || "",
+        durationSec: Number(body.durationSec) || 0,
+        segmentSeconds,
+        quality,
+        status: "processing",
+        stage: "info",
+        percent: 5,
+        message: "Menyiapkan pemotongan YouTube...",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        parts: [],
+        error: null,
+      };
+      saveJob(job);
+
+      downloadAndSplitYouTube({
+        url,
+        segmentSeconds,
+        quality,
+        outputDir: jobDir,
+        onProgress: (p) => {
+          job.stage = p.stage;
+          job.percent = p.percent;
+          job.message = p.message;
+          job.updatedAt = new Date().toISOString();
+          saveJob(job);
+        },
+      })
+        .then((manifest) => {
+          job.title = manifest.title;
+          job.channel = manifest.channel;
+          job.thumbnail = manifest.thumbnail;
+          job.videoId = manifest.videoId;
+          job.durationSec = manifest.durationSec;
+          job.durationFormatted = manifest.durationFormatted;
+          job.parts = manifest.parts;
+          job.partCount = manifest.partCount;
+          job.totalSizeBytes = manifest.totalSizeBytes;
+          job.status = "done";
+          job.stage = "done";
+          job.percent = 100;
+          job.message = "Selesai! " + manifest.partCount + " part siap diunduh.";
+          job.updatedAt = new Date().toISOString();
+          saveJob(job);
+        })
+        .catch((err) => {
+          job.status = "error";
+          job.stage = "error";
+          job.error = err.message;
+          job.message = "Gagal: " + err.message;
+          job.updatedAt = new Date().toISOString();
+          saveJob(job);
+        });
+
+      return sendJson(res, 202, { ok: true, jobId, job: serializeJob(job) });
+    }
+
+    if (req.method === "POST" && pathname === "/api/split-upload") {
+      const rawName = decodeURIComponent(String(req.headers["x-file-name"] || parsed.searchParams.get("filename") || "video.mp4"));
+      const segmentSeconds = Math.max(5, Math.floor(Number(req.headers["x-segment-seconds"] || parsed.searchParams.get("segmentSeconds") || 300)));
+      const ext = path.extname(rawName) || ".mp4";
+      const jobId = "up-" + Date.now() + "-" + crypto.randomBytes(3).toString("hex");
+      const jobDir = path.join(JOBS_DIR, jobId);
+      fs.mkdirSync(jobDir, { recursive: true });
+      const inputPath = path.join(jobDir, "upload" + ext);
+
+      await new Promise((resolve, reject) => {
+        const ws = fs.createWriteStream(inputPath);
+        req.pipe(ws);
+        ws.on("finish", resolve);
+        ws.on("error", reject);
+        req.on("error", reject);
+      });
+
+      const durationSec = await probeDuration(inputPath);
+      const job = {
+        id: jobId,
+        sourceType: "upload",
+        url: "",
+        title: path.basename(rawName, ext),
+        channel: "Upload Lokal",
+        thumbnail: "",
+        durationSec,
+        durationFormatted: formatTime(durationSec),
+        segmentSeconds,
+        status: "processing",
+        stage: "splitting",
+        percent: 65,
+        message: "Memotong video lokal per " + formatTime(segmentSeconds) + "...",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        parts: [],
+        error: null,
+      };
+      saveJob(job);
+
+      splitVideoFile({
+        inputPath,
+        outputDir: jobDir,
+        segmentSeconds,
+        onProgress: (p) => {
+          job.stage = p.stage;
+          job.percent = p.percent;
+          job.message = p.message;
+          job.updatedAt = new Date().toISOString();
+          saveJob(job);
+        },
+      })
+        .then(({ parts }) => {
+          try { fs.unlinkSync(inputPath); } catch {}
+          job.parts = parts;
+          job.partCount = parts.length;
+          job.totalSizeBytes = parts.reduce((a, p) => a + p.sizeBytes, 0);
+          job.status = "done";
+          job.stage = "done";
+          job.percent = 100;
+          job.message = "Selesai! " + parts.length + " part siap diunduh.";
+          job.updatedAt = new Date().toISOString();
+          saveJob(job);
+        })
+        .catch((err) => {
+          job.status = "error";
+          job.stage = "error";
+          job.error = err.message;
+          job.message = "Gagal: " + err.message;
+          job.updatedAt = new Date().toISOString();
+          saveJob(job);
+        });
+
+      return sendJson(res, 202, { ok: true, jobId, job: serializeJob(job) });
+    }
+
+    if (req.method === "GET" && pathname === "/api/jobs") {
+      const list = [...jobs.values()]
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .map(serializeJob);
+      return sendJson(res, 200, { ok: true, jobs: list });
+    }
+
+    if (req.method === "DELETE" && pathname === "/api/jobs") {
+      let deleted = 0;
+      for (const [id, job] of [...jobs.entries()]) {
+        if (job.status === "processing") continue;
+        try { fs.rmSync(path.join(JOBS_DIR, id), { recursive: true, force: true }); } catch {}
+        jobs.delete(id);
+        deleted++;
+      }
+      return sendJson(res, 200, { ok: true, deleted });
+    }
+
+    const jobMatch = pathname.match(/^\/api\/jobs\/([a-zA-Z0-9_-]+)$/);
+    if (jobMatch) {
+      const job = jobs.get(jobMatch[1]);
+      if (!job) return sendJson(res, 404, { error: "Job tidak ditemukan." });
+      if (req.method === "GET") return sendJson(res, 200, { ok: true, job: serializeJob(job) });
+      if (req.method === "DELETE") {
+        try { fs.rmSync(path.join(JOBS_DIR, job.id), { recursive: true, force: true }); } catch {}
+        jobs.delete(job.id);
+        return sendJson(res, 200, { ok: true, deletedId: job.id });
+      }
+    }
+
+    const partMatch = pathname.match(/^\/api\/jobs\/([a-zA-Z0-9_-]+)\/parts\/([a-zA-Z0-9._-]+)$/);
+    if (req.method === "GET" && partMatch) {
+      const job = jobs.get(partMatch[1]);
+      if (!job) return sendJson(res, 404, { error: "Job tidak ditemukan." });
+      const safeFile = path.basename(partMatch[2]);
+      const filePath = path.join(JOBS_DIR, job.id, safeFile);
+      if (!fs.existsSync(filePath)) return sendJson(res, 404, { error: "File part tidak ditemukan." });
+      const stat = fs.statSync(filePath);
+      const isDownload = parsed.searchParams.get("download") === "1";
+      const headers = { "Content-Type": "video/mp4", "Accept-Ranges": "bytes" };
+      if (isDownload) headers["Content-Disposition"] = "attachment; filename=\"" + slugify(job.title || "video", 28) + "-" + safeFile + "\"";
+
+      const range = req.headers.range;
+      if (range) {
+        const m = range.match(/bytes=(\d*)-(\d*)/);
+        const start = m && m[1] ? parseInt(m[1], 10) : 0;
+        const end = m && m[2] ? Math.min(parseInt(m[2], 10), stat.size - 1) : stat.size - 1;
+        headers["Content-Range"] = "bytes " + start + "-" + end + "/" + stat.size;
+        headers["Content-Length"] = end - start + 1;
+        res.writeHead(206, headers);
+        fs.createReadStream(filePath, { start, end }).pipe(res);
+      } else {
+        headers["Content-Length"] = stat.size;
+        res.writeHead(200, headers);
+        fs.createReadStream(filePath).pipe(res);
+      }
+      return;
+    }
+
+    const zipMatch = pathname.match(/^\/api\/jobs\/([a-zA-Z0-9_-]+)\/zip$/);
+    if (req.method === "GET" && zipMatch) {
+      const job = jobs.get(zipMatch[1]);
+      if (!job) return sendJson(res, 404, { error: "Job tidak ditemukan." });
+      return await streamZip(res, job);
+    }
+
+    return sendJson(res, 404, { error: "Endpoint tidak ditemukan." });
+  } catch (err) {
+    return sendJson(res, 500, { error: err.message || "Terjadi kesalahan pada worker." });
+  }
+});
+
+server.listen(PORT, "127.0.0.1", () => {
+  console.log("Urus Potong Worker listening on http://127.0.0.1:" + PORT);
+});
