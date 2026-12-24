@@ -1,7 +1,8 @@
-import { spawn, execFileSync } from "node:child_process";
+﻿import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+const DEFAULT_COOKIE_PATHS = [process.env.URUS_POTONG_COOKIES, "C:\\kerja\\urus-potong\\secrets\\youtube-cookies.txt", path.resolve(import.meta.dirname, "..", "secrets", "youtube-cookies.txt")].filter(Boolean); export function getCookieArgs() { for (const p of DEFAULT_COOKIE_PATHS) { try { if (p && fs.existsSync(p) && fs.statSync(p).size > 20) return ["--cookies", p]; } catch {} } return []; }
 const DEFAULT_YTDLP_PATHS = [
   "C:\\kerja\\urus-potong\\bin\\yt-dlp.exe",
   path.resolve(import.meta.dirname, "..", "bin", "yt-dlp.exe"),
@@ -112,7 +113,7 @@ export function planSegments(durationSec, segmentSeconds = 300) {
       durationSec: Math.round((end - start) * 10) / 10,
       startFormatted: formatTime(start),
       endFormatted: formatTime(end),
-      rangeFormatted: formatTime(start) + "–" + formatTime(end),
+      rangeFormatted: formatTime(start) + "â€“" + formatTime(end),
     });
   }
   return parts;
@@ -165,7 +166,7 @@ function findFfmpegDir() {
 export async function getPlaylistUrls(url) {
   const { ytdlp } = findBinaries();
   if (!ytdlp) throw new Error("yt-dlp tidak ditemukan di sistem.");
-  const { stdout } = await runProc(ytdlp, ["--flat-playlist", "--dump-json", "--no-warnings", url.trim()]);
+  const { stdout } = await runProc(ytdlp, [...getCookieArgs(), "--flat-playlist", "--dump-json", "--no-warnings", url.trim()]);
   const items = [];
   for (const line of stdout.trim().split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -185,7 +186,7 @@ export async function getVideoInfo(url) {
   const videoId = parseYouTubeId(url);
   if (!videoId) throw new Error("Link YouTube tidak valid. Gunakan format youtube.com/watch?v=..., youtu.be/..., shorts/..., atau live/...");
 
-  const { stdout } = await runProc(ytdlp, ["--js-runtimes", "node", "--remote-components", "ejs:github", "--dump-json", "--no-playlist", "--no-warnings", url.trim()]);
+  const { stdout } = await runProc(ytdlp, [...getCookieArgs(), "--js-runtimes", "node", "--remote-components", "ejs:github", "--dump-json", "--no-playlist", "--no-warnings", url.trim()]);
   const raw = JSON.parse(stdout.trim().split(/\r?\n/).pop());
   const duration = Number(raw.duration) || 0;
   return {
@@ -278,7 +279,7 @@ export async function splitVideoFile({ inputPath, outputDir, segmentSeconds = 30
       endSec,
       startFormatted: formatTime(startSec),
       endFormatted: formatTime(endSec),
-      rangeFormatted: formatTime(startSec) + "–" + formatTime(endSec),
+      rangeFormatted: formatTime(startSec) + "â€“" + formatTime(endSec),
     });
   }
   return { parts, usedFallback };
@@ -304,6 +305,7 @@ export async function downloadAndSplitYouTube({ url, segmentSeconds = 300, quali
   const ffDir = ffmpeg === "ffmpeg" ? findFfmpegDir() : path.dirname(ffmpeg);
 
   const args = [
+    ...getCookieArgs(),
     "--js-runtimes", "node", "--remote-components", "ejs:github", "--concurrent-fragments", "8", "--no-mtime", "-f", formatSelector,
     "--merge-output-format", "mp4",
     "--no-playlist", "--newline", "--no-warnings",

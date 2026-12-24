@@ -9,3 +9,6 @@ worker/*.log
 publik/*.log
 agy-prompt.txt
 *.err
+
+secrets/
+*cookies*.txt
