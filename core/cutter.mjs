@@ -3,7 +3,66 @@ import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-const DEFAULT_COOKIE_PATHS = [process.env.URUS_POTONG_COOKIES, "C:\\kerja\\urus-potong\\secrets\\youtube-cookies.txt", path.resolve(import.meta.dirname, "..", "secrets", "youtube-cookies.txt")].filter(Boolean); export function getCookieArgs() { for (const p of DEFAULT_COOKIE_PATHS) { try { if (p && fs.existsSync(p) && fs.statSync(p).size > 20) { const tmp = path.join(os.tmpdir(), `urus-potong-ytc-${process.pid}-${Date.now()}.txt`); fs.copyFileSync(p, tmp); return ["--cookies", tmp]; } } catch {} } return []; }
+import { DatabaseSync } from "node:sqlite";
+const DEFAULT_COOKIE_PATHS = [process.env.URUS_POTONG_COOKIES, "C:\\kerja\\urus-potong\\secrets\\youtube-cookies.txt", path.resolve(import.meta.dirname, "..", "secrets", "youtube-cookies.txt")].filter(Boolean);
+
+// Profil Firefox khusus YouTube (login sekali di Firefox CPU Box) -> yt-dlp ambil cookies otomatis.
+export const FIREFOX_YT_PROFILE = process.env.URUS_YT_FIREFOX_PROFILE || "C:\\kerja\\firefox-yt-profile";
+const YT_LOGIN_COOKIE_NAMES = new Set(["SID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO"]);
+
+/** Cek ringan apakah profil Firefox punya cookie login YouTube. Tidak pernah membaca/mencetak nilai cookie. */
+export function firefoxProfileHasYouTubeLogin(profileDir = FIREFOX_YT_PROFILE) {
+  const db = path.join(profileDir, "cookies.sqlite");
+  let tmpDir = null;
+  try {
+    if (!fs.existsSync(db)) return false;
+    // Salin db + wal/shm agar cookie terbaru (yang masih di WAL saat Firefox terbuka) ikut terbaca.
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "urus-ff-ck-"));
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const s = db + suffix;
+      if (fs.existsSync(s)) fs.copyFileSync(s, path.join(tmpDir, "cookies.sqlite" + suffix));
+    }
+    const conn = new DatabaseSync(path.join(tmpDir, "cookies.sqlite"));
+    try {
+      const rows = conn.prepare("SELECT name FROM moz_cookies WHERE host LIKE '%youtube.com%'").all();
+      return rows.some((r) => YT_LOGIN_COOKIE_NAMES.has(String(r.name)));
+    } finally {
+      conn.close();
+    }
+  } catch {
+    return false;
+  } finally {
+    if (tmpDir) { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} }
+  }
+}
+
+function fileCookieArgs() {
+  for (const p of DEFAULT_COOKIE_PATHS) {
+    try {
+      if (p && fs.existsSync(p) && fs.statSync(p).size > 20) {
+        const tmp = path.join(os.tmpdir(), "urus-potong-ytc-" + process.pid + "-" + Date.now() + ".txt");
+        fs.copyFileSync(p, tmp);
+        return ["--cookies", tmp];
+      }
+    } catch {}
+  }
+  return [];
+}
+
+// Prioritas: 1) profil Firefox khusus YouTube bila sudah login (atau URUS_YT_COOKIE_MODE=firefox),
+// 2) salinan sementara cookies file (file master tidak pernah diberikan langsung ke yt-dlp).
+export function getCookieArgs() {
+  const mode = String(process.env.URUS_YT_COOKIE_MODE || "").trim().toLowerCase();
+  if (mode !== "file") {
+    try {
+      const db = path.join(FIREFOX_YT_PROFILE, "cookies.sqlite");
+      if (fs.existsSync(db) && (mode === "firefox" || firefoxProfileHasYouTubeLogin())) {
+        return ["--cookies-from-browser", "firefox:" + FIREFOX_YT_PROFILE];
+      }
+    } catch {}
+  }
+  return fileCookieArgs();
+}
 const DEFAULT_YTDLP_PATHS = [
   "C:\\kerja\\urus-potong\\bin\\yt-dlp.exe",
   path.resolve(import.meta.dirname, "..", "bin", "yt-dlp.exe"),
@@ -167,7 +226,7 @@ function findFfmpegDir() {
 export async function getPlaylistUrls(url) {
   const { ytdlp } = findBinaries();
   if (!ytdlp) throw new Error("yt-dlp tidak ditemukan di sistem.");
-  const { stdout } = await runProc(ytdlp, [...getCookieArgs(), "--flat-playlist", "--dump-json", "--no-warnings", url.trim()]);
+  const { stdout } = await runProc(ytdlp, [...getCookieArgs(), "--sleep-requests", "1", "--flat-playlist", "--dump-json", "--no-warnings", url.trim()]);
   const items = [];
   for (const line of stdout.trim().split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -187,7 +246,7 @@ export async function getVideoInfo(url) {
   const videoId = parseYouTubeId(url);
   if (!videoId) throw new Error("Link YouTube tidak valid. Gunakan format youtube.com/watch?v=..., youtu.be/..., shorts/..., atau live/...");
 
-  const { stdout } = await runProc(ytdlp, [...getCookieArgs(), "--js-runtimes", "node", "--remote-components", "ejs:github", "--dump-json", "--no-playlist", "--no-warnings", url.trim()]);
+  const { stdout } = await runProc(ytdlp, [...getCookieArgs(), "--sleep-requests", "1", "--js-runtimes", "node", "--remote-components", "ejs:github", "--dump-json", "--no-playlist", "--no-warnings", url.trim()]);
   const raw = JSON.parse(stdout.trim().split(/\r?\n/).pop());
   const duration = Number(raw.duration) || 0;
   return {
@@ -306,7 +365,7 @@ export async function downloadAndSplitYouTube({ url, segmentSeconds = 300, quali
   const ffDir = ffmpeg === "ffmpeg" ? findFfmpegDir() : path.dirname(ffmpeg);
 
   const args = [
-    ...getCookieArgs(),
+    ...getCookieArgs(), "--sleep-requests", "1",
     "--js-runtimes", "node", "--remote-components", "ejs:github", "--concurrent-fragments", "8", "--no-mtime", "-f", formatSelector,
     "--merge-output-format", "mp4",
     "--no-playlist", "--newline", "--no-warnings",
