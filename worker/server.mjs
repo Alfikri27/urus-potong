@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { downloadAndSplitYouTube, findBinaries, getVideoInfo, planSegments, splitVideoFile, slugify, probeDuration, formatTime } from "../core/cutter.mjs";
+import { getCookiesStatus, saveCookiesFromRaw, deleteCookiesFile } from "../core/cutter.mjs";
 
 const PORT = Number(process.env.PORT || 3890);
 const JOBS_DIR = path.resolve(import.meta.dirname, "jobs");
@@ -545,6 +546,30 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, r);
       }
       return sendJson(res, 405, { error: "Method not allowed on /mcp" });
+    }
+
+    // Kelola Cookies YouTube — respons hanya status, TIDAK PERNAH isi cookie.
+    if (pathname === "/api/cookies/status" || pathname === "/api/cookies") {
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method === "GET" && pathname === "/api/cookies/status") {
+        return sendJson(res, 200, getCookiesStatus());
+      }
+      if (req.method === "POST" && pathname === "/api/cookies") {
+        let body;
+        try { body = await readJsonBody(req, 2 * 1024 * 1024); }
+        catch { return sendJson(res, 400, { ok: false, error: "Body JSON tidak valid atau terlalu besar." }); }
+        const raw = typeof body.raw === "string" ? body.raw : "";
+        try {
+          const result = saveCookiesFromRaw(raw);
+          return sendJson(res, 200, result);
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: err?.message || "Cookies tidak valid.", ...getCookiesStatus() , ok: false });
+        }
+      }
+      if (req.method === "DELETE" && pathname === "/api/cookies") {
+        return sendJson(res, 200, deleteCookiesFile());
+      }
+      return sendJson(res, 405, { ok: false, error: "Method tidak diizinkan." });
     }
 
     if (req.method === "POST" && pathname === "/api/info") {

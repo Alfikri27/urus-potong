@@ -35,6 +35,7 @@ import type {
   SplitRequestPayload,
 } from "@/lib/types";
 import { ConfirmModal } from "./ConfirmModal";
+import { CookiesPanel } from "./CookiesPanel";
 import { HistoryPanel } from "./HistoryPanel";
 import { JobResultsGrid } from "./JobResultsGrid";
 import { LocalUploadTab } from "./LocalUploadTab";
@@ -509,6 +510,14 @@ export function UrusPotongApp() {
             </div>
           </div>
         </section>
+
+        {/* Kelola Cookies YouTube */}
+        <CookiesPanel
+          workerUrl={settings.workerUrl}
+          workerOnline={workerStatus === "online"}
+          onNotify={notify}
+          onRequestConfirm={setConfirmConfig}
+        />
 
         {/* Main Workspace Card with Tabs */}
         <section className="rounded-3xl border border-[#D7B48C]/70 bg-white p-4 shadow-sm sm:p-6 dark:border-[#4A352C] dark:bg-[#241713]">

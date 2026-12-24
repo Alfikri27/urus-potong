@@ -394,3 +394,107 @@ export async function downloadAndSplitBatch({ urls, segmentSeconds = 300, qualit
   fs.writeFileSync(path.join(baseDir, "batch-manifest.json"), JSON.stringify(batchManifest, null, 2), "utf8");
   return batchManifest;
 }
+
+// ===== Kelola Cookies YouTube (tanpa pernah mengembalikan isi cookie) =====
+export const COOKIE_FILE_PATH = process.env.URUS_POTONG_COOKIES_FILE || "C:\\kerja\\urus-potong\\secrets\\youtube-cookies.txt";
+
+function isYouTubeOrGoogleDomain(domain) {
+  const d = String(domain || "").replace(/^#HttpOnly_/i, "").replace(/^\./, "").toLowerCase();
+  return /(^|\.)(youtube\.com|google\.com|youtube-nocookie\.com)$/.test(d);
+}
+
+function cleanField(v) {
+  return String(v ?? "").replace(/[\t\r\n]/g, "");
+}
+
+function netscapeLineFromJson(c) {
+  if (!c || typeof c !== "object") return null;
+  const name = cleanField(c.name);
+  if (!name) return null;
+  let domain = cleanField(c.domain).trim();
+  if (!domain) return null;
+  const hostOnly = c.hostOnly === true;
+  if (!hostOnly && !domain.startsWith(".")) domain = "." + domain;
+  if (hostOnly && domain.startsWith(".")) domain = domain.slice(1);
+  const includeSub = domain.startsWith(".") ? "TRUE" : "FALSE";
+  const p = cleanField(c.path || "/") || "/";
+  const secure = c.secure === true || String(c.secure).toUpperCase() === "TRUE" ? "TRUE" : "FALSE";
+  let exp = 0;
+  if (!c.session) {
+    const e = Number(c.expirationDate ?? c.expires ?? c.expiration ?? 0);
+    if (Number.isFinite(e) && e > 0) exp = Math.floor(e);
+  }
+  const prefix = c.httpOnly === true ? "#HttpOnly_" : "";
+  return [prefix + domain, includeSub, p, secure, String(exp), name, cleanField(c.value)].join("\t");
+}
+
+function parseNetscapeLines(text) {
+  const out = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    let line = rawLine;
+    if (!line.trim()) continue;
+    const isHttpOnly = /^#HttpOnly_/i.test(line);
+    if (line.startsWith("#") && !isHttpOnly) continue;
+    const cols = line.split("\t");
+    if (cols.length < 7) continue;
+    out.push(cols.slice(0, 7).join("\t"));
+  }
+  return out;
+}
+
+/** Mengenali JSON Cookie-Editor atau teks Netscape. Mengembalikan { format, lines }. Melempar Error berbahasa Indonesia tanpa isi cookie. */
+export function normalizeCookiesInput(raw) {
+  const text = String(raw ?? "").replace(/^\uFEFF/, "").trim();
+  if (!text) throw new Error("Isi cookies kosong. Tempel JSON Cookie-Editor atau teks cookies.txt.");
+  let lines = [];
+  let format = "netscape";
+  if (text.startsWith("[") || text.startsWith("{")) {
+    format = "json";
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error("Format JSON cookies tidak valid."); }
+    if (!Array.isArray(data) && data && typeof data === "object") {
+      data = Array.isArray(data.cookies) ? data.cookies : Array.isArray(data.data) ? data.data : null;
+    }
+    if (!Array.isArray(data)) throw new Error("JSON cookies harus berupa array dari Cookie-Editor.");
+    lines = data.map(netscapeLineFromJson).filter(Boolean);
+  } else {
+    lines = parseNetscapeLines(text);
+  }
+  if (lines.length === 0) throw new Error("Tidak ditemukan cookie yang valid. Gunakan JSON Cookie-Editor atau cookies.txt (7 kolom dipisah tab).");
+  const relevant = lines.filter((l) => isYouTubeOrGoogleDomain(l.split("\t")[0]));
+  if (relevant.length === 0) throw new Error("Tidak ada cookie untuk domain youtube.com atau google.com.");
+  return { format, lines };
+}
+
+function countCookieLines(filePath) {
+  try { return parseNetscapeLines(fs.readFileSync(filePath, "utf8")).length; } catch { return 0; }
+}
+
+export function getCookiesStatus(filePath = COOKIE_FILE_PATH) {
+  try {
+    if (fs.existsSync(filePath)) {
+      const st = fs.statSync(filePath);
+      const cookieCount = countCookieLines(filePath);
+      if (st.size > 0 && cookieCount > 0) {
+        return { ok: true, hasCookies: true, cookieCount, updatedAt: st.mtime.toISOString() };
+      }
+    }
+  } catch {}
+  return { ok: true, hasCookies: false, cookieCount: 0, updatedAt: null };
+}
+
+export function saveCookiesFromRaw(raw, filePath = COOKIE_FILE_PATH) {
+  const { format, lines } = normalizeCookiesInput(raw);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const body = "# Netscape HTTP Cookie File\n# Disimpan oleh Urus Potong. Jangan dibagikan.\n" + lines.join("\n") + "\n";
+  const tmp = filePath + ".tmp-" + process.pid;
+  fs.writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+  return { ...getCookiesStatus(filePath), format };
+}
+
+export function deleteCookiesFile(filePath = COOKIE_FILE_PATH) {
+  try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
+  return { ok: true, hasCookies: false, cookieCount: 0, updatedAt: null };
+}
+

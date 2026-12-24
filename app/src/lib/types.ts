@@ -113,3 +113,11 @@ export interface ConfirmDialogConfig {
   tone?: "danger" | "primary";
   onConfirm: () => Promise<void> | void;
 }
+
+export interface CookiesStatus {
+  ok: boolean;
+  hasCookies: boolean;
+  cookieCount: number;
+  updatedAt: string | null;
+  format?: string;
+}

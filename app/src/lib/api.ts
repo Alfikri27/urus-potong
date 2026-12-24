@@ -6,6 +6,7 @@ import type {
   SplitRequestPayload,
   SplitResponse,
   VideoInfoResponse,
+  CookiesStatus,
 } from "./types";
 
 async function parseErrorMessage(res: Response): Promise<string> {
@@ -169,4 +170,29 @@ export async function deleteAllJobs(workerUrl: string): Promise<void> {
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res));
   }
+}
+
+export async function fetchCookiesStatus(workerUrl: string): Promise<CookiesStatus> {
+  const res = await fetch(`${normalizeWorkerUrl(workerUrl)}/api/cookies/status`, {
+    method: "GET",
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  return (await res.json()) as CookiesStatus;
+}
+
+export async function saveCookies(workerUrl: string, raw: string): Promise<CookiesStatus> {
+  const res = await fetch(`${normalizeWorkerUrl(workerUrl)}/api/cookies`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ raw }),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  return (await res.json()) as CookiesStatus;
+}
+
+export async function deleteCookies(workerUrl: string): Promise<CookiesStatus> {
+  const res = await fetch(`${normalizeWorkerUrl(workerUrl)}/api/cookies`, { method: "DELETE" });
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  return (await res.json()) as CookiesStatus;
 }
