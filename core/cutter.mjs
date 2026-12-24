@@ -1,8 +1,9 @@
-﻿import { spawn, execFileSync } from "node:child_process";
+import os from "node:os";
+import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-const DEFAULT_COOKIE_PATHS = [process.env.URUS_POTONG_COOKIES, "C:\\kerja\\urus-potong\\secrets\\youtube-cookies.txt", path.resolve(import.meta.dirname, "..", "secrets", "youtube-cookies.txt")].filter(Boolean); export function getCookieArgs() { for (const p of DEFAULT_COOKIE_PATHS) { try { if (p && fs.existsSync(p) && fs.statSync(p).size > 20) return ["--cookies", p]; } catch {} } return []; }
+const DEFAULT_COOKIE_PATHS = [process.env.URUS_POTONG_COOKIES, "C:\\kerja\\urus-potong\\secrets\\youtube-cookies.txt", path.resolve(import.meta.dirname, "..", "secrets", "youtube-cookies.txt")].filter(Boolean); export function getCookieArgs() { for (const p of DEFAULT_COOKIE_PATHS) { try { if (p && fs.existsSync(p) && fs.statSync(p).size > 20) { const tmp = path.join(os.tmpdir(), `urus-potong-ytc-${process.pid}-${Date.now()}.txt`); fs.copyFileSync(p, tmp); return ["--cookies", tmp]; } } catch {} } return []; }
 const DEFAULT_YTDLP_PATHS = [
   "C:\\kerja\\urus-potong\\bin\\yt-dlp.exe",
   path.resolve(import.meta.dirname, "..", "bin", "yt-dlp.exe"),
