@@ -1,4 +1,4 @@
-﻿import http from "node:http";
+import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -75,8 +75,8 @@ function setCors(req, res) {
   const allowed = origin === "*" || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin) || /^https:\/\/[a-z0-9-]+\.vercel\.app$/.test(origin) || /^https:\/\/[a-z0-9-]+\.sabaksentral\.com$/.test(origin);
   res.setHeader("Access-Control-Allow-Origin", allowed ? origin : "https://urus-potong.vercel.app");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Api-Key, X-File-Name, X-Segment-Seconds");
-  res.setHeader("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Authorization, X-Api-Key, X-File-Name, X-Segment-Seconds, Mcp-Session-Id, MCP-Protocol-Version");
+  res.setHeader("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Mcp-Session-Id");
 }
 
 function sendJson(res, status, data) {
@@ -211,6 +211,285 @@ async function streamZip(res, job) {
   res.end(eocd);
 }
 
+
+const PUBLIC_BASE_URL = (process.env.URUS_POTONG_PUBLIC_URL || "https://potong-api.sabaksentral.com").replace(/\/$/, "");
+
+function serializeJobForMcp(job) {
+  const base = serializeJob(job);
+  const jobDir = path.join(JOBS_DIR, job.id);
+  return {
+    ...base,
+    jobDir,
+    publicZipUrl: PUBLIC_BASE_URL + base.zipUrl,
+    parts: (base.parts || []).map((p) => ({
+      ...p,
+      localPath: path.join(jobDir, p.filename),
+      publicStreamUrl: PUBLIC_BASE_URL + p.streamUrl,
+      publicDownloadUrl: PUBLIC_BASE_URL + p.downloadUrl,
+    })),
+  };
+}
+
+function startYouTubeSplitJob({ url, segmentSeconds, quality, title, channel, thumbnail, durationSec }) {
+  const jobId = "job-" + Date.now() + "-" + crypto.randomBytes(3).toString("hex");
+  const jobDir = path.join(JOBS_DIR, jobId);
+  const job = {
+    id: jobId,
+    sourceType: "youtube",
+    url,
+    title: title || "Memuat info YouTube...",
+    channel: channel || "",
+    thumbnail: thumbnail || "",
+    durationSec: Number(durationSec) || 0,
+    segmentSeconds,
+    quality,
+    status: "processing",
+    stage: "info",
+    percent: 5,
+    message: "Menyiapkan pemotongan YouTube...",
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    parts: [],
+    error: null,
+  };
+  saveJob(job);
+
+  const promise = downloadAndSplitYouTube({
+    url,
+    segmentSeconds,
+    quality,
+    outputDir: jobDir,
+    onProgress: (p) => {
+      job.stage = p.stage;
+      job.percent = p.percent;
+      job.message = p.message;
+      job.updatedAt = new Date().toISOString();
+      saveJob(job);
+    },
+  })
+    .then((manifest) => {
+      job.title = manifest.title;
+      job.channel = manifest.channel;
+      job.thumbnail = manifest.thumbnail;
+      job.videoId = manifest.videoId;
+      job.durationSec = manifest.durationSec;
+      job.durationFormatted = manifest.durationFormatted;
+      job.parts = manifest.parts;
+      job.partCount = manifest.partCount;
+      job.totalSizeBytes = manifest.totalSizeBytes;
+      job.status = "done";
+      job.stage = "done";
+      job.percent = 100;
+      job.message = "Selesai! " + manifest.partCount + " part siap diunduh.";
+      job.updatedAt = new Date().toISOString();
+      saveJob(job);
+      return job;
+    })
+    .catch((err) => {
+      job.status = "error";
+      job.stage = "error";
+      job.error = err.message;
+      job.message = "Gagal: " + err.message;
+      job.updatedAt = new Date().toISOString();
+      saveJob(job);
+      return job;
+    });
+
+  return { jobId, job, promise };
+}
+
+const MCP_SERVER_INFO = {
+  name: "urus-potong-mcp",
+  version: "1.0.0",
+};
+
+const MCP_TOOLS = [
+  {
+    name: "urus_potong_info",
+    description: "Ambil metadata video YouTube (judul, channel, durasi, thumbnail, dan estimasi daftar Part 1..N sesuai durasi potong).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "URL video YouTube publik." },
+        segmentSeconds: { type: "number", description: "Durasi tiap part dalam detik (default 300 = 5 menit)." },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "urus_potong_split",
+    description: "Mulai unduh & potong video YouTube otomatis FULL per N menit sampai detik terakhir (hapus file video utuh otomatis, pakai yt-dlp paralel + ffmpeg -c copy tanpa re-encode).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "URL video YouTube publik." },
+        menit: { type: "number", description: "Durasi tiap part dalam menit (contoh: 2, 3, 4, 5; default 5)." },
+        resolusi: { type: "string", enum: ["360p", "480p", "720p", "1080p", "best"], description: "Resolusi video (default 720p)." },
+        wait: { type: "boolean", description: "Jika true, tunggu hingga pemotongan selesai sebelum membalas (default false)." },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "urus_potong_status",
+    description: "Cek progress dan daftar part hasil pemotongan (Part 1..N, path lokal CPU Box, URL download publik, ukuran, durasi) untuk satu job_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "ID job pemotongan dari urus_potong_split." },
+      },
+      required: ["job_id"],
+    },
+  },
+  {
+    name: "urus_potong_list",
+    description: "Tampilkan daftar job pemotongan terbaru di worker Urus Potong.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "number", description: "Jumlah maksimal job yang ditampilkan (default 20)." },
+      },
+    },
+  },
+  {
+    name: "urus_potong_delete",
+    description: "Hapus satu job pemotongan beserta seluruh file part-nya dari disk CPU Box.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "ID job pemotongan yang akan dihapus." },
+      },
+      required: ["job_id"],
+    },
+  },
+];
+
+async function executeMcpTool(name, args = {}) {
+  if (name === "urus_potong_info") {
+    const url = String(args.url || "").trim();
+    if (!url) throw new Error("Parameter 'url' wajib diisi.");
+    const segmentSeconds = Math.max(5, Math.floor(Number(args.segmentSeconds) || 300));
+    const info = await getVideoInfo(url);
+    const plannedParts = planSegments(info.duration, segmentSeconds);
+    return {
+      ok: true,
+      info,
+      segmentSeconds,
+      plannedPartCount: plannedParts.length,
+      plannedParts,
+    };
+  }
+
+  if (name === "urus_potong_split") {
+    const url = String(args.url || "").trim();
+    if (!url) throw new Error("Parameter 'url' wajib diisi.");
+    const menit = Number(args.menit) > 0 ? Number(args.menit) : 5;
+    const segmentSeconds = Math.max(5, Math.round(menit * 60));
+    const rawQ = String(args.resolusi || "720p").toLowerCase().replace(/p$/, "");
+    const quality = ["360", "480", "720", "1080", "best"].includes(rawQ) ? rawQ : "720";
+    const wait = Boolean(args.wait);
+    const { jobId, job, promise } = startYouTubeSplitJob({ url, segmentSeconds, quality });
+    if (wait) {
+      const doneJob = await promise;
+      return { ok: doneJob.status === "done", job_id: jobId, job: serializeJobForMcp(doneJob) };
+    }
+    return {
+      ok: true,
+      job_id: jobId,
+      status: job.status,
+      message: "Job pemotongan dimulai. Gunakan urus_potong_status dengan job_id ini untuk memantau progress & daftar part.",
+      job: serializeJobForMcp(job),
+    };
+  }
+
+  if (name === "urus_potong_status") {
+    const jobId = String(args.job_id || "").trim();
+    if (!jobId) throw new Error("Parameter 'job_id' wajib diisi.");
+    const job = jobs.get(jobId);
+    if (!job) throw new Error("Job tidak ditemukan: " + jobId);
+    return { ok: true, job: serializeJobForMcp(job) };
+  }
+
+  if (name === "urus_potong_list") {
+    const limit = Math.max(1, Math.min(100, Math.floor(Number(args.limit) || 20)));
+    const list = [...jobs.values()]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, limit)
+      .map(serializeJobForMcp);
+    return { ok: true, count: list.length, total: jobs.size, jobs: list };
+  }
+
+  if (name === "urus_potong_delete") {
+    const jobId = String(args.job_id || "").trim();
+    if (!jobId) throw new Error("Parameter 'job_id' wajib diisi.");
+    const job = jobs.get(jobId);
+    if (!job) throw new Error("Job tidak ditemukan: " + jobId);
+    try { fs.rmSync(path.join(JOBS_DIR, job.id), { recursive: true, force: true }); } catch {}
+    jobs.delete(job.id);
+    return { ok: true, deleted_job_id: jobId, message: "Job dan seluruh file part berhasil dihapus." };
+  }
+
+  throw new Error("Tool MCP tidak dikenal: " + name);
+}
+
+async function handleMcpRpcMessage(msg) {
+  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
+    return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" } };
+  }
+  const { id, method, params } = msg;
+  const isNotification = id === undefined || id === null;
+
+  if (method === "notifications/initialized" || method === "notifications/cancelled") {
+    return null;
+  }
+  if (method === "ping") {
+    return isNotification ? null : { jsonrpc: "2.0", id, result: {} };
+  }
+  if (method === "initialize") {
+    const requestedVersion = typeof params?.protocolVersion === "string" ? params.protocolVersion : "2025-03-26";
+    const protocolVersion = ["2024-11-05", "2025-03-26"].includes(requestedVersion) ? requestedVersion : "2025-03-26";
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: MCP_SERVER_INFO,
+        instructions: "MCP server Urus Potong untuk cek metadata YouTube dan potong video YouTube otomatis FULL per N menit sampai detik terakhir (hapus file utuh otomatis).",
+      },
+    };
+  }
+  if (method === "tools/list") {
+    return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
+  }
+  if (method === "tools/call") {
+    const toolName = String(params?.name || "");
+    const toolArgs = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
+    try {
+      const result = await executeMcpTool(toolName, toolArgs);
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          structuredContent: result,
+        },
+      };
+    } catch (err) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: "Error: " + (err?.message || String(err)) }],
+        },
+      };
+    }
+  }
+  if (isNotification) return null;
+  return { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found: " + String(method) } };
+}
+
 const server = http.createServer(async (req, res) => {
   setCors(req, res);
   if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
@@ -237,6 +516,35 @@ const server = http.createServer(async (req, res) => {
         totalJobs: jobs.size,
         timestamp: new Date().toISOString(),
       });
+    }
+
+    if (pathname === "/mcp") {
+      if (req.method === "GET") {
+        return sendJson(res, 200, {
+          ok: true,
+          protocol: "mcp-streamable-http",
+          protocolVersions: ["2024-11-05", "2025-03-26"],
+          serverInfo: MCP_SERVER_INFO,
+          endpoint: PUBLIC_BASE_URL + "/mcp",
+          tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description })),
+        });
+      }
+      if (req.method === "POST") {
+        const body = await readJsonBody(req);
+        if (Array.isArray(body)) {
+          const responses = [];
+          for (const item of body) {
+            const r = await handleMcpRpcMessage(item);
+            if (r) responses.push(r);
+          }
+          if (responses.length === 0) { res.writeHead(202); res.end(); return; }
+          return sendJson(res, 200, responses);
+        }
+        const r = await handleMcpRpcMessage(body);
+        if (!r) { res.writeHead(202); res.end(); return; }
+        return sendJson(res, 200, r);
+      }
+      return sendJson(res, 405, { error: "Method not allowed on /mcp" });
     }
 
     if (req.method === "POST" && pathname === "/api/info") {

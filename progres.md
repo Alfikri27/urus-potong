@@ -11,3 +11,9 @@
 - **Backend Worker & Tunnel Permanen:** Worker berjalan di `127.0.0.1:3890`, diekspos lewat named Cloudflare Tunnel `urus-potong` di `https://potong-api.sabaksentral.com` + Scheduled Task `UrusPotongWorker`.
 - **Aplikasi Web (via Antigravity `agy`):** Next.js 16 App Router + TypeScript + Tailwind CSS, tema Coklat-Krem Sidiq + Dark Mode, Tab YouTube (embed + pratinjau Part instan, pilihan durasi 1/2/3/4/5/10 mnt + kustom, resolusi 360p–Best), Tab Upload Lokal, Riwayat + Pengaturan dengan dialog konfirmasi kustom, PWA lengkap.
 - **Verifikasi:** 15/15 unit test lulus, `tsc --noEmit` 0 error, `next build` 0 error, uji nyata CLI & Worker API dengan Big Buck Bunny (10:35 -> 3 part FULL), deploy produksi Vercel `https://urus-potong.vercel.app`.
+
+## 24 Desember 2026 — Endpoint MCP Streamable HTTP
+- Menambahkan endpoint GET /mcp & POST /mcp (JSON-RPC 2.0, protokol 2024-11-05 & 2025-03-26) di worker/server.mjs dengan 5 tools: urus_potong_info, urus_potong_split, urus_potong_status, urus_potong_list, urus_potong_delete. 
+- Worker direstart dan terverifikasi live di https://potong-api.sabaksentral.com/mcp (HTTP 200 untuk initialize, 	ools/list, dan 	ools/call urus_potong_info).
+- Terdaftar dan terverifikasi aktif (5 tool) di Urus Brankas (https://brankassidiq.online).
+
