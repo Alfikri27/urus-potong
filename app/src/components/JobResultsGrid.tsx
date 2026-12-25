@@ -12,6 +12,8 @@ import {
   X,
 } from "lucide-react";
 import { resolveWorkerAssetUrl } from "@/lib/api";
+import { autoDeleteView } from "@/lib/autodelete";
+import { AutoDeleteBanner } from "./AutoDeleteBanner";
 import { formatBytes, formatTime } from "@/lib/segments";
 import type { JobRecord } from "@/lib/types";
 
@@ -19,12 +21,18 @@ interface JobResultsGridProps {
   job: JobRecord;
   workerUrl: string;
   onRequestDeleteJob: (job: JobRecord) => void;
+  deadlineAt?: number | null;
+  onAutoExpire?: (job: JobRecord) => void;
+  onDownloadStart?: (job: JobRecord) => void;
 }
 
 export function JobResultsGrid({
   job,
   workerUrl,
   onRequestDeleteJob,
+  deadlineAt = null,
+  onAutoExpire,
+  onDownloadStart,
 }: JobResultsGridProps) {
   const [previewPartIndex, setPreviewPartIndex] = useState<number | null>(null);
 
@@ -88,6 +96,7 @@ export function JobResultsGrid({
           <a
             href={zipHref}
             download
+            onClick={() => onDownloadStart?.(job)}
             className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#3E2723] px-4 py-2.5 text-sm font-semibold text-[#FBF8F4] shadow-sm transition hover:bg-[#52342F] sm:flex-none dark:bg-[#A66E43] dark:hover:bg-[#8D5A34]"
           >
             <Archive className="h-4 w-4" />
@@ -104,6 +113,13 @@ export function JobResultsGrid({
           </button>
         </div>
       </div>
+
+      <AutoDeleteBanner
+        view={autoDeleteView(job, deadlineAt)}
+        deadlineAt={deadlineAt}
+        remainingParts={job.deliveredParts && job.deliveredParts.length > 0 ? job.parts.length : 0}
+        onExpire={() => onAutoExpire?.(job)}
+      />
 
       {/* Parts Cards Grid */}
       <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -178,6 +194,7 @@ export function JobResultsGrid({
                 <a
                   href={downloadHref}
                   download={part.filename}
+                  onClick={() => onDownloadStart?.(job)}
                   className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#A66E43] px-3 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-[#8D5A34]"
                 >
                   <Download className="h-3.5 w-3.5" />

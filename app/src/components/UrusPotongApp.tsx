@@ -19,9 +19,11 @@ import {
   fetchHealth,
   fetchJob,
   fetchJobs,
+  isNotFoundError,
   startYouTubeSplit,
   uploadAndSplitVideo,
 } from "@/lib/api";
+import { computeDeadline, MSG_DELIVERED, MSG_EXPIRED } from "@/lib/autodelete";
 import {
   DEFAULT_WORKER_URL,
   normalizeWorkerUrl,
@@ -88,6 +90,12 @@ export function UrusPotongApp() {
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [confirmConfig, setConfirmConfig] = useState<ConfirmDialogConfig | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
+
+  // Auto-Hapus 1 menit
+  const [deadlineAt, setDeadlineAt] = useState<number | null>(null);
+  const [removedNotice, setRemovedNotice] = useState<"expired" | "delivered" | null>(null);
+  const downloadIntentRef = useRef<Set<string>>(new Set());
+  const transferSeenRef = useRef<Set<string>>(new Set());
 
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const resultsAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -187,6 +195,10 @@ export function UrusPotongApp() {
 
     const healthInterval = setInterval(() => {
       void refreshHealth(settings.workerUrl);
+      // Sinkronkan riwayat secara senyap (job yang dihapus otomatis hilang dari daftar).
+      void fetchJobs(settings.workerUrl)
+        .then((res) => setJobs(res.jobs || []))
+        .catch(() => undefined);
     }, 20000);
 
     return () => clearInterval(healthInterval);
@@ -240,6 +252,92 @@ export function UrusPotongApp() {
       }
     };
   }, [activeJob?.id, activeJob?.status, settings.workerUrl, refreshJobs, notify]);
+
+  // --- Auto-Hapus 1 menit ---
+  const markRemoved = useCallback(
+    (jobId: string, kind: "expired" | "delivered") => {
+      downloadIntentRef.current.delete(jobId);
+      transferSeenRef.current.delete(jobId);
+      setRemovedNotice(kind);
+      setActiveJob((prev) => (prev && prev.id === jobId ? null : prev));
+      setJobs((prev) => prev.filter((item) => item.id !== jobId));
+      void refreshJobs(settings.workerUrl);
+    },
+    [refreshJobs, settings.workerUrl]
+  );
+
+  // Sinkronkan hitung mundur dengan jam worker setiap kali data job diperbarui.
+  useEffect(() => {
+    setDeadlineAt(computeDeadline(activeJob, Date.now()));
+    if (activeJob && activeJob.status === "processing") setRemovedNotice(null);
+  }, [activeJob]);
+
+  // Polling job "done": sinkron sisa waktu, deteksi hapus otomatis (404) tanpa error merah.
+  useEffect(() => {
+    if (!activeJob || activeJob.status !== "done") return;
+    const jobId = activeJob.id;
+    const workerUrl = settings.workerUrl;
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetchJob(workerUrl, jobId);
+        if (!res.job) return;
+        if (res.job.autoDeleteInMs === null || res.job.transferActive) {
+          transferSeenRef.current.add(jobId);
+        }
+        if (res.job.deliveredParts && res.job.deliveredParts.length > 0) {
+          transferSeenRef.current.add(jobId);
+        }
+        setActiveJob((prev) => (prev && prev.id === jobId ? res.job : prev));
+      } catch (err) {
+        if (isNotFoundError(err)) {
+          const delivered =
+            downloadIntentRef.current.has(jobId) || transferSeenRef.current.has(jobId);
+          markRemoved(jobId, delivered ? "delivered" : "expired");
+        }
+        // galat jaringan lain: abaikan, coba lagi pada tick berikutnya
+      }
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [activeJob?.id, activeJob?.status, settings.workerUrl, markRemoved]);
+
+  const handleDownloadStart = useCallback((job: JobRecord) => {
+    downloadIntentRef.current.add(job.id);
+    setDeadlineAt(null); // jeda tampilan; worker menjeda timer saat transfer dimulai
+  }, []);
+
+  // Hitung mundur habis: hapus otomatis tanpa ConfirmModal (kecuali worker menandai transfer aktif).
+  const handleAutoExpire = useCallback(
+    async (job: JobRecord) => {
+      const workerUrl = settings.workerUrl;
+      try {
+        const fresh = await fetchJob(workerUrl, job.id);
+        const left = fresh.job?.autoDeleteInMs;
+        if (fresh.job && (left === null || (typeof left === "number" && left > 1500))) {
+          setActiveJob(fresh.job); // diunduh / dijeda / waktu diperbarui
+          return;
+        }
+      } catch (err) {
+        if (isNotFoundError(err)) {
+          const delivered =
+            downloadIntentRef.current.has(job.id) || transferSeenRef.current.has(job.id);
+          markRemoved(job.id, delivered ? "delivered" : "expired");
+        } else {
+          setDeadlineAt(Date.now() + 3000); // coba lagi
+        }
+        return;
+      }
+      try {
+        await deleteJob(workerUrl, job.id);
+      } catch (err) {
+        if (!isNotFoundError(err)) {
+          setDeadlineAt(Date.now() + 3000);
+          return;
+        }
+      }
+      markRemoved(job.id, "expired");
+    },
+    [settings.workerUrl, markRemoved]
+  );
 
   const scrollToResults = () => {
     setTimeout(() => {
@@ -591,7 +689,30 @@ export function UrusPotongApp() {
               job={activeJob}
               workerUrl={settings.workerUrl}
               onRequestDeleteJob={handleRequestDeleteJob}
+              deadlineAt={deadlineAt}
+              onAutoExpire={(job) => void handleAutoExpire(job)}
+              onDownloadStart={handleDownloadStart}
             />
+          )}
+
+          {removedNotice && !activeJob && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 rounded-2xl border border-[#D7B48C]/70 bg-[#F5ECE3] px-4 py-3 text-sm font-semibold text-[#6D4C41] dark:border-[#4A352C] dark:bg-[#34231C] dark:text-[#D7B48C]"
+            >
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#A66E43]" />
+              <span className="min-w-0 flex-1 break-words">
+                {removedNotice === "delivered" ? MSG_DELIVERED : MSG_EXPIRED}
+              </span>
+              <button
+                type="button"
+                onClick={() => setRemovedNotice(null)}
+                aria-label="Tutup pemberitahuan"
+                className="shrink-0 rounded-lg p-1 text-[#6D4C41] transition hover:bg-[#EADAC9] dark:text-[#D7B48C] dark:hover:bg-[#4A352C]"
+              >
+                <XCircle className="h-4 w-4" />
+              </button>
+            </div>
           )}
         </div>
 

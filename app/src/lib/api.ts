@@ -18,6 +18,19 @@ async function parseErrorMessage(res: Response): Promise<string> {
   }
 }
 
+export class HttpError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+  }
+}
+
+export function isNotFoundError(err: unknown): boolean {
+  return err instanceof HttpError && err.status === 404;
+}
+
 export function resolveWorkerAssetUrl(workerUrl: string, assetPath: string): string {
   if (!assetPath) return "";
   if (/^https?:\/\//i.test(assetPath)) return assetPath;
@@ -146,7 +159,7 @@ export async function fetchJob(workerUrl: string, jobId: string): Promise<Single
     }
   );
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res));
+    throw new HttpError(await parseErrorMessage(res), res.status);
   }
   return (await res.json()) as SingleJobResponse;
 }
@@ -159,7 +172,7 @@ export async function deleteJob(workerUrl: string, jobId: string): Promise<void>
     }
   );
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res));
+    throw new HttpError(await parseErrorMessage(res), res.status);
   }
 }
 

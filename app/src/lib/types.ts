@@ -71,6 +71,14 @@ export interface JobRecord {
   parts: JobPart[];
   zipUrl: string;
   error?: string | null;
+  /** Waktu job selesai (ISO). Tidak ada pada job lama sebelum fitur Auto-Hapus. */
+  doneAt?: string;
+  /** Batas waktu hapus otomatis (ISO); null = dijeda saat unduhan berlangsung. */
+  autoDeleteAt?: string | null;
+  /** Sisa ms sebelum hapus otomatis menurut jam worker; null = dijeda. */
+  autoDeleteInMs?: number | null;
+  transferActive?: boolean;
+  deliveredParts?: string[];
 }
 
 export interface SplitRequestPayload {

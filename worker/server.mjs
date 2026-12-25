@@ -2,6 +2,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { createAutoDelete } from "./autodelete.mjs";
 import { downloadAndSplitYouTube, findBinaries, getVideoInfo, planSegments, splitVideoFile, slugify, probeDuration, formatTime } from "../core/cutter.mjs";
 import { getCookiesStatus, saveCookiesFromRaw, deleteCookiesFile } from "../core/cutter.mjs";
 
@@ -32,6 +33,14 @@ function crc32File(filePath) {
 }
 
 const jobs = new Map();
+// Auto-Hapus 1 menit (60 detik) setelah job selesai tanpa diunduh; lihat autodelete.mjs.
+const autoDelete = createAutoDelete({ jobs, jobsDir: JOBS_DIR, persist: (j) => saveJob(j) });
+
+function pipeFile(res, rs) {
+  res.once("close", () => rs.destroy());
+  rs.on("error", () => res.destroy());
+  rs.pipe(res);
+}
 
 function loadExistingJobs() {
   if (!fs.existsSync(JOBS_DIR)) return;
@@ -62,13 +71,15 @@ function cleanupOldJobs() {
   for (const [id, job] of jobs.entries()) {
     const age = now - new Date(job.createdAt).getTime();
     if (age > JOB_TTL_MS && job.status !== "processing") {
-      try { fs.rmSync(path.join(JOBS_DIR, id), { recursive: true, force: true }); } catch {}
+      autoDelete.deleteJob(id);
       jobs.delete(id);
     }
   }
 }
 
 loadExistingJobs();
+// Job baru (punya doneAt) melanjutkan timer 60 detik; job lama tanpa doneAt tetap aturan lama 24 jam.
+for (const j of [...jobs.values()]) autoDelete.armFromRecord(j);
 setInterval(cleanupOldJobs, 60 * 60 * 1000);
 
 function setCors(req, res) {
@@ -106,6 +117,7 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
 function serializeJob(job) {
   return {
     ...job,
+    ...autoDelete.info(job),
     parts: (job.parts || []).map((p) => ({
       index: p.index,
       totalParts: p.totalParts || (job.parts ? job.parts.length : 1),
@@ -278,7 +290,7 @@ function startYouTubeSplitJob({ url, segmentSeconds, quality, title, channel, th
       job.parts = manifest.parts;
       job.partCount = manifest.partCount;
       job.totalSizeBytes = manifest.totalSizeBytes;
-      job.status = "done";
+      job.status = "done"; job.doneAt = new Date().toISOString(); autoDelete.arm(job);
       job.stage = "done";
       job.percent = 100;
       job.message = "Selesai! " + manifest.partCount + " part siap diunduh.";
@@ -425,7 +437,7 @@ async function executeMcpTool(name, args = {}) {
     if (!jobId) throw new Error("Parameter 'job_id' wajib diisi.");
     const job = jobs.get(jobId);
     if (!job) throw new Error("Job tidak ditemukan: " + jobId);
-    try { fs.rmSync(path.join(JOBS_DIR, job.id), { recursive: true, force: true }); } catch {}
+    autoDelete.deleteJob(job.id);
     jobs.delete(job.id);
     return { ok: true, deleted_job_id: jobId, message: "Job dan seluruh file part berhasil dihapus." };
   }
@@ -632,7 +644,7 @@ const server = http.createServer(async (req, res) => {
           job.parts = manifest.parts;
           job.partCount = manifest.partCount;
           job.totalSizeBytes = manifest.totalSizeBytes;
-          job.status = "done";
+          job.status = "done"; job.doneAt = new Date().toISOString(); autoDelete.arm(job);
           job.stage = "done";
           job.percent = 100;
           job.message = "Selesai! " + manifest.partCount + " part siap diunduh.";
@@ -707,7 +719,7 @@ const server = http.createServer(async (req, res) => {
           job.parts = parts;
           job.partCount = parts.length;
           job.totalSizeBytes = parts.reduce((a, p) => a + p.sizeBytes, 0);
-          job.status = "done";
+          job.status = "done"; job.doneAt = new Date().toISOString(); autoDelete.arm(job);
           job.stage = "done";
           job.percent = 100;
           job.message = "Selesai! " + parts.length + " part siap diunduh.";
@@ -737,7 +749,7 @@ const server = http.createServer(async (req, res) => {
       let deleted = 0;
       for (const [id, job] of [...jobs.entries()]) {
         if (job.status === "processing") continue;
-        try { fs.rmSync(path.join(JOBS_DIR, id), { recursive: true, force: true }); } catch {}
+        autoDelete.deleteJob(id);
         jobs.delete(id);
         deleted++;
       }
@@ -750,7 +762,7 @@ const server = http.createServer(async (req, res) => {
       if (!job) return sendJson(res, 404, { error: "Job tidak ditemukan." });
       if (req.method === "GET") return sendJson(res, 200, { ok: true, job: serializeJob(job) });
       if (req.method === "DELETE") {
-        try { fs.rmSync(path.join(JOBS_DIR, job.id), { recursive: true, force: true }); } catch {}
+        autoDelete.deleteJob(job.id);
         jobs.delete(job.id);
         return sendJson(res, 200, { ok: true, deletedId: job.id });
       }
@@ -765,6 +777,14 @@ const server = http.createServer(async (req, res) => {
       if (!fs.existsSync(filePath)) return sendJson(res, 404, { error: "File part tidak ditemukan." });
       const stat = fs.statSync(filePath);
       const isDownload = parsed.searchParams.get("download") === "1";
+      let sentEnd = stat.size - 1;
+      // Hanya unduhan sungguhan (?download=1) yang menjeda timer & memicu hapus; stream/pratinjau tidak.
+      if (isDownload && autoDelete.beginTransfer(job.id)) {
+        res.once("close", () => autoDelete.endTransfer(job.id, {
+          completed: res.writableFinished && (res.statusCode === 200 || sentEnd === stat.size - 1),
+          filename: safeFile,
+        }));
+      }
       const headers = { "Content-Type": "video/mp4", "Accept-Ranges": "bytes" };
       if (isDownload) headers["Content-Disposition"] = "attachment; filename=\"" + slugify(job.title || "video", 28) + "-" + safeFile + "\"";
 
@@ -775,12 +795,13 @@ const server = http.createServer(async (req, res) => {
         const end = m && m[2] ? Math.min(parseInt(m[2], 10), stat.size - 1) : stat.size - 1;
         headers["Content-Range"] = "bytes " + start + "-" + end + "/" + stat.size;
         headers["Content-Length"] = end - start + 1;
+        sentEnd = end;
         res.writeHead(206, headers);
-        fs.createReadStream(filePath, { start, end }).pipe(res);
+        pipeFile(res, fs.createReadStream(filePath, { start, end }));
       } else {
         headers["Content-Length"] = stat.size;
         res.writeHead(200, headers);
-        fs.createReadStream(filePath).pipe(res);
+        pipeFile(res, fs.createReadStream(filePath));
       }
       return;
     }
@@ -789,6 +810,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && zipMatch) {
       const job = jobs.get(zipMatch[1]);
       if (!job) return sendJson(res, 404, { error: "Job tidak ditemukan." });
+      if (autoDelete.beginTransfer(job.id)) {
+        res.once("close", () => autoDelete.endTransfer(job.id, { completed: res.writableFinished && res.statusCode === 200 }));
+      }
       return await streamZip(res, job);
     }
 
